@@ -166,6 +166,7 @@ struct ch397_common_private {
 struct ch397_profile {
 	bool fw_cmds;		/* firmware >= 0x37 implements CH397_WR_ETH_MACCFG/_AUTONEG */
 	bool rx_len_has_fcs;	/* RX header length counts the trailing 4-byte FCS */
+	u32 mac_cfg_clear;	/* CH397_ETH_MAC_CFG bits to clear on every MAC write */
 };
 
 static const struct ch397_profile ch397_default_profile = {
@@ -179,6 +180,12 @@ static const struct ch397_profile ch397_default_profile = {
 static const struct ch397_profile ch397_e396_profile = {
 	.fw_cmds = false,
 	.rx_len_has_fcs = true,
+	/*
+	 * Firmware sets bit 3 after every link change; with it set, 802.3-length
+	 * frames (e.g. STP BPDUs) arrive truncated and no FCS is appended. With it
+	 * clear, every frame arrives whole with a valid FCS (verified 2026-12-21).
+	 */
+	.mac_cfg_clear = BIT(3),
 };
 
 static const struct ch397_profile *ch397_profile(struct usbnet *dev)
@@ -705,6 +712,7 @@ static void work_func(struct work_struct *work)
 			return;
 		}
 		dp->presvd_mac_cfg = (value | dp->presvd_mac_mask_set) & ~dp->presvd_mac_mask_clear;
+		dp->presvd_mac_cfg &= ~ch397_profile(dp->dev)->mac_cfg_clear;
 
 		if (test_and_clear_bit(CH397_CHECK_MAC, &dp->flags)) {
 			if (!(dp->presvd_mac_cfg & CH397_RX_CTRL_EN) || !(dp->presvd_mac_cfg & CH397_TX_CTRL_EN))
@@ -1062,6 +1070,7 @@ static int ch397_link_reset(struct usbnet *dev)
 		value &= ~CH397_MEDIUM_FD;
 
 	value |= CH397_FLOWCTRL_EN;
+	value &= ~ch397_profile(dev)->mac_cfg_clear;
 
 	if (ch397_has_fw_cmds(dev)) {
 		err = ch397_write(dp->dev, CH397_WR_ETH_MACCFG, value, 0, NULL);
