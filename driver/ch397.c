@@ -19,6 +19,7 @@
  * V1.3 - add support for frame in multiple usb packets
  * V1.4 - add support for multicast setting and parameters saving when autoneg off
  * V1.5 - add support for mac address filtering and fix tx_fixup/rx_fixup functions
+ * e396 - add 1a86:e396 profile; fix tx_fixup use-after-free and status length check
  *      - add flow control
  */
 
@@ -41,6 +42,8 @@
 #include <linux/workqueue.h>
 #include <linux/kernel.h>
 #include <linux/crc32.h>
+
+#include "ch397_frame.h"
 
 #define DRIVER_AUTHOR "WCH"
 #define DRIVER_DESC   "USB ethernet driver for ch336/ch339/ch396/ch397, etc."
@@ -158,6 +161,39 @@ struct ch397_common_private {
 	struct ch397_mac_cfg mac_cfg;
 	struct ch397_rx_fixup_info rx_fixup_info;
 };
+
+/* Per-device differences, carried in driver_info->data. */
+struct ch397_profile {
+	bool fw_cmds;		/* firmware >= 0x37 implements CH397_WR_ETH_MACCFG/_AUTONEG */
+	bool rx_len_has_fcs;	/* RX header length counts the trailing 4-byte FCS */
+};
+
+static const struct ch397_profile ch397_default_profile = {
+	.fw_cmds = true,
+};
+
+/*
+ * 1a86:e396 (bcdDevice 7.3a, fwver 0x3a): same 8-byte TX/RX framing, but the
+ * firmware STALLs 0x1E/0x1F, so the MAC is configured with CH397_USB_WR_REG.
+ */
+static const struct ch397_profile ch397_e396_profile = {
+	.fw_cmds = false,
+	.rx_len_has_fcs = true,
+};
+
+static const struct ch397_profile *ch397_profile(struct usbnet *dev)
+{
+	const struct ch397_profile *p = (const void *)dev->driver_info->data;
+
+	return p ? p : &ch397_default_profile;
+}
+
+static bool ch397_has_fw_cmds(struct usbnet *dev)
+{
+	struct ch397_common_private *dp = dev->driver_priv;
+
+	return ch397_profile(dev)->fw_cmds && dp->chip_info.fwver >= 0x37;
+}
 
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 8, 0))
 
@@ -331,7 +367,6 @@ static int ch397_mdio_read(struct net_device *net, int phy_id, int loc)
 static void ch397_mdio_write(struct net_device *net, int phy_id, int loc, int val)
 {
 	struct usbnet *dev = netdev_priv(net);
-	struct ch397_common_private *dp = dev->driver_priv;
 	__le16 res = cpu_to_le16(val);
 
 	if (phy_id) {
@@ -339,7 +374,7 @@ static void ch397_mdio_write(struct net_device *net, int phy_id, int loc, int va
 		return;
 	}
 
-	if (dp->chip_info.fwver >= 0x37) {
+	if (ch397_has_fw_cmds(dev)) {
 		if ((res & ~(BMCR_SPEED100 | BMCR_ANENABLE | BMCR_ANRESTART | BMCR_FULLDPLX)) == 0x00) {
 			if ((res & (BMCR_SPEED100 | BMCR_FULLDPLX)) == (BMCR_SPEED100 | BMCR_FULLDPLX)) {
 				return;
@@ -413,7 +448,7 @@ static int ch397_set_settings(struct net_device *net, struct ethtool_cmd *cmd)
 #endif
 	}
 
-	if ((dp->chip_info.fwver >= 0x37) && (dp->speed == SPEED_100) && (dp->duplex == DUPLEX_FULL)) {
+	if (ch397_has_fw_cmds(dev) && (dp->speed == SPEED_100) && (dp->duplex == DUPLEX_FULL)) {
 		if (!dp->autoneg)
 			ch397_set_autoneg(dev, false);
 		else
@@ -676,7 +711,7 @@ static void work_func(struct work_struct *work)
 				dp->presvd_mac_cfg |= CH397_RX_CTRL_EN | CH397_TX_CTRL_EN;
 		}
 
-		if (dp->chip_info.fwver >= 0x37) {
+		if (ch397_has_fw_cmds(dp->dev)) {
 			err = ch397_write(dp->dev, CH397_WR_ETH_MACCFG, dp->presvd_mac_cfg, 0, NULL);
 			if (err < 0) {
 				netdev_err(dp->dev->net, "%s, Error setting mac-configure value.\n", __func__);
@@ -815,7 +850,7 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 			offset = rx->remaining_pad;
 			header = get_unaligned_le32(skb->data + offset);
 			offset = 0;
-			if ((header < ETH_MIN_PACKET_SIZE) || (header > ETH_DEF_PACKET_SIZE + VLAN_HLEN)) {
+			if (ch397_rx_frame_len(header, ch397_profile(dev)->rx_len_has_fcs) < 0) {
 				netdev_err(dev->net, "%s : Bad Header Length in S2: 0x%x\n", __func__, header);
 				reset_ch397_rx_fixup_info(rx);
 			}
@@ -843,13 +878,13 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 			/* get the packet length */
 			rx->size = (rx->header + 3) & 0xFFFC;
 
-			if ((rx->header < ETH_MIN_PACKET_SIZE) || (rx->header > ETH_DEF_PACKET_SIZE + VLAN_HLEN)) {
+			if (ch397_rx_frame_len(rx->header, ch397_profile(dev)->rx_len_has_fcs) < 0) {
 				netdev_err(dev->net, "%s : Bad Header Length: 0x%x\n", __func__, rx->header);
 				reset_ch397_rx_fixup_info(rx);
 				return 0;
 			}
 
-			if (rx->size > ((ETH_DEF_PACKET_SIZE + VLAN_HLEN + 3) & 0xFFFC)) {
+			if (rx->size > ((CH397_ETH_MAX + CH397_VLAN_HLEN + CH397_FCS_LEN + 3) & 0xFFFC)) {
 				netdev_err(dev->net, "%s : Bad RX Length: 0x%x\n", __func__, rx->size);
 				reset_ch397_rx_fixup_info(rx);
 				return 0;
@@ -886,6 +921,8 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 			data_tmp = skb_put(rx->ch397_skb, copy_length);
 			memcpy(data_tmp, skb->data + offset, copy_length);
 			if (rx->state != STATE_S2) {
+				if (ch397_profile(dev)->rx_len_has_fcs)
+					skb_trim(rx->ch397_skb, ch397_rx_frame_len(rx->header, true));
 				usbnet_skb_return(dev, rx->ch397_skb);
 				rx->ch397_skb = NULL;
 			}
@@ -911,30 +948,16 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 
 static struct sk_buff *ch397_tx_fixup(struct usbnet *dev, struct sk_buff *skb, gfp_t flags)
 {
-	int pad;
-	int len = skb->len;
-	int packet_len = 0;
-	struct ethhdr *eth = eth_hdr(skb);
+	unsigned int packet_len, total;
+	int pad, vlan;
 
-	if (eth->h_proto == htons(ETH_P_8021Q))
-		len = min(len, ETH_DEF_PACKET_SIZE + VLAN_HLEN);
-	else
-		len = min(len, ETH_DEF_PACKET_SIZE);
-
-	if (len < ETH_MIN_PACKET_SIZE)
-		len = ETH_MIN_PACKET_SIZE;
-
-	packet_len = len;
-	len += CH397_TX_OVERHEAD;
-	len = (len + 3) & 0xFFFFFFFC;
-
-	if (len == 512 || len == 1024) {
-		len += 4;
-		packet_len += 4;
-	}
-
-	len -= CH397_TX_OVERHEAD;
-	pad = len - skb->len;
+	/* Read the EtherType now: skb may be replaced by skb_copy_expand() below. */
+	if (skb->len < ETH_HLEN)
+		goto drop;
+	vlan = ((struct ethhdr *)skb->data)->h_proto == htons(ETH_P_8021Q);
+	if (ch397_tx_lengths(skb->len, vlan, &packet_len, &total))
+		goto drop;
+	pad = total - CH397_TX_OVERHEAD - skb->len;
 
 	if (skb_headroom(skb) < CH397_TX_OVERHEAD || skb_tailroom(skb) < pad) {
 		struct sk_buff *skb2;
@@ -952,15 +975,8 @@ static struct sk_buff *ch397_tx_fixup(struct usbnet *dev, struct sk_buff *skb, g
 		__skb_put(skb, pad);
 	}
 
-	if (eth->h_proto == htons(ETH_P_8021Q))
-		packet_len = min(packet_len, ETH_DEF_PACKET_SIZE + VLAN_HLEN);
-	else
-		packet_len = min(packet_len, ETH_DEF_PACKET_SIZE);
 	memset(skb->data, 0, CH397_TX_OVERHEAD);
-	skb->data[0] = packet_len;
-	skb->data[1] = packet_len >> 8;
-	skb->data[2] = packet_len >> 16;
-	skb->data[3] = packet_len >> 24;
+	put_unaligned_le32(packet_len, skb->data);
 
 #if (LINUX_VERSION_CODE > KERNEL_VERSION(3, 18, 12))
 	usbnet_set_skb_tx_stats(skb, 1, 0);
@@ -972,6 +988,10 @@ static struct sk_buff *ch397_tx_fixup(struct usbnet *dev, struct sk_buff *skb, g
 #endif
 
 	return skb;
+
+drop:
+	dev_kfree_skb_any(skb);
+	return NULL;
 }
 
 static void ch397_status(struct usbnet *dev, struct urb *urb)
@@ -984,10 +1004,12 @@ static void ch397_status(struct usbnet *dev, struct urb *urb)
 	if (urb->actual_length < 8)
 		return;
 
-	crc_num = *(__le16 *)((u8 *)urb->transfer_buffer + 10);
-	if (crc_num != dp->crc_num) {
-		netdev_dbg(dev->net, "ch397 rx crc: %d\n", crc_num);
-		dp->crc_num = crc_num;
+	if (urb->actual_length >= 12) {
+		crc_num = get_unaligned((__le16 *)((u8 *)urb->transfer_buffer + 10));
+		if (crc_num != dp->crc_num) {
+			netdev_dbg(dev->net, "ch397 rx crc: %d\n", le16_to_cpu(crc_num));
+			dp->crc_num = crc_num;
+		}
 	}
 
 	event = urb->transfer_buffer;
@@ -996,7 +1018,7 @@ static void ch397_status(struct usbnet *dev, struct urb *urb)
 		usbnet_link_change(dev, link, 1);
 		netdev_dbg(dev->net, "Link Status is: %d\n", link);
 		if (link == 0) {
-			if ((dp->chip_info.fwver < 0x37) || (dp->speed != SPEED_100) || (dp->duplex != DUPLEX_FULL)) {
+			if (!ch397_has_fw_cmds(dev) || (dp->speed != SPEED_100) || (dp->duplex != DUPLEX_FULL)) {
 				if (!dp->autoneg) {
 					set_bit(CH397_LINK_CHG, &dp->flags);
 					queue_delayed_work(dp->wq, &dp->schedule_work,
@@ -1041,7 +1063,7 @@ static int ch397_link_reset(struct usbnet *dev)
 
 	value |= CH397_FLOWCTRL_EN;
 
-	if (dp->chip_info.fwver >= 0x37) {
+	if (ch397_has_fw_cmds(dev)) {
 		err = ch397_write(dp->dev, CH397_WR_ETH_MACCFG, value, 0, NULL);
 		if (err < 0) {
 			netdev_err(dp->dev->net, "%s, Error setting mac-configure value.\n", __func__);
@@ -1072,6 +1094,19 @@ static const struct driver_info ch397_info = {
 	.status = ch397_status,
 	.link_reset = ch397_link_reset,
 	.reset = ch397_link_reset,
+};
+
+static const struct driver_info ch397_e396_info = {
+	.description = "WCH 1a86:e396 USB2.0 Ethernet",
+	.flags = FLAG_ETHER | FLAG_LINK_INTR | FLAG_MULTI_PACKET,
+	.bind = ch397_bind,
+	.unbind = ch397_unbind,
+	.rx_fixup = ch397_rx_fixup,
+	.tx_fixup = ch397_tx_fixup,
+	.status = ch397_status,
+	.link_reset = ch397_link_reset,
+	.reset = ch397_link_reset,
+	.data = (unsigned long)&ch397_e396_profile,
 };
 
 static int ch397_probe(struct usb_interface *intf, const struct usb_device_id *id)
@@ -1127,6 +1162,15 @@ static const struct usb_device_id ch397_ids[] = {
 	{
 		USB_DEVICE(0x1a86, 0x5394), /* ch336 chip */
 		.driver_info = (unsigned long)&ch397_info,
+	},
+
+	/*
+	 * Vendor-class interface only: the device stays in CDC-ECM (config 2,
+	 * cdc_ether) unless the user selects config 1, so probe never switches it.
+	 */
+	{
+		USB_DEVICE_INTERFACE_CLASS(0x1a86, 0xe396, USB_CLASS_VENDOR_SPEC),
+		.driver_info = (unsigned long)&ch397_e396_info,
 	},
 
 	{},
