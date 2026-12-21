@@ -23,6 +23,9 @@
  *      - 1a86:e396: select the vendor configuration first; at 100 Mb send every
  *        frame shifted by one nibble (see ch397_frame.h); repair the bulk
  *        packet length registers of units that come up with 64
+ *      - stop talking to a chip whose control requests time out; 1a86:e396:
+ *        restart a chip that was configured before this driver loaded, and
+ *        write the MAC configuration again when received data is misframed
  *      - add flow control
  */
 
@@ -60,7 +63,7 @@
 #define CH397_USB_WR_OTP     0x14
 #define CH397_USB_RD_PHY     0x15
 #define CH397_USB_WR_PHY     0x16
-#define CH397_RESET_CMD	     0x18
+#define CH397_RESET_CMD	     0x18	/* wValue 4: the chip restarts and re-enumerates */
 #define CH397_WR_ETH_MACCFG  0x1E
 #define CH397_WR_ETH_AUTONEG 0x1F
 
@@ -165,6 +168,7 @@ struct ch397_common_private {
 	struct ch397_rx_fixup_info rx_fixup_info;
 	u8 (*shift_tbl)[CH397_SHIFT_STEER];	/* per frame length, tx_shift_100 profiles only */
 	bool tx_shift;				/* link is at 100 Mb: use it */
+	bool hung;				/* a control request timed out: see ch397_ctrl_done() */
 };
 
 /* Per-device differences, carried in driver_info->data. */
@@ -299,13 +303,44 @@ int usbnet_write_cmd(struct usbnet *dev, u8 cmd, u8 reqtype, u16 value, u16 inde
 
 #endif
 
+static bool ch397_hung(struct usbnet *dev)
+{
+	struct ch397_common_private *dp = dev->driver_priv;	/* NULL early in bind */
+
+	return dp && dp->hung;
+}
+
+/*
+ * A chip that stops answering makes every control request wait out its 5 s
+ * timeout, and link queries (ethtool, sysfs speed) make three of them while
+ * holding RTNL: one hung adapter then stalls all networking on the host. So
+ * after the first timeout, take the interface away and send nothing more.
+ * A chip in that state did not come back after its port was disabled and
+ * enabled again (it no longer enumerates); it needs its power removed.
+ */
+static void ch397_ctrl_done(struct usbnet *dev, int err)
+{
+	struct ch397_common_private *dp = dev->driver_priv;
+
+	if (err != -ETIMEDOUT || !dp || dp->hung)
+		return;
+	dp->hung = true;
+	netif_device_detach(dev->net);
+	netif_carrier_off(dev->net);
+	netdev_err(dev->net, "adapter stopped answering control requests; leaving it down. Unplug it and plug it in again.\n");
+}
+
 static int ch397_read(struct usbnet *dev, u8 cmd, u32 reg, u16 length, void *data)
 {
 	int err, i;
 	u16 value = (u16)(reg & 0xFFFF);
 	u16 index = (u16)((reg >> 16) & 0xFFFF);
 
+	if (ch397_hung(dev))
+		return -ENODEV;
+
 	err = usbnet_read_cmd(dev, cmd, USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE, value, index, data, length);
+	ch397_ctrl_done(dev, err);
 	if (err != length && err >= 0)
 		err = -EINVAL;
 
@@ -328,7 +363,11 @@ static int ch397_write(struct usbnet *dev, u8 cmd, u32 reg, u16 length, void *da
 	u16 value = (u16)(reg & 0xFFFF);
 	u16 index = (u16)((reg >> 16) & 0xFFFF);
 
+	if (ch397_hung(dev))
+		return -ENODEV;
+
 	err = usbnet_write_cmd(dev, cmd, USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE, value, index, data, length);
+	ch397_ctrl_done(dev, err);
 	if (err >= 0 && err < length)
 		err = -EINVAL;
 
@@ -370,7 +409,7 @@ static int ch397_write_shared_word(struct usbnet *dev, int phy, u8 reg, __le16 *
 static int ch397_mdio_read(struct net_device *net, int phy_id, int loc)
 {
 	struct usbnet *dev = netdev_priv(net);
-	__le16 res;
+	__le16 res = 0;	/* what a failed read returns */
 
 	if (phy_id) {
 		netdev_dbg(dev->net, "Only internal phy supported\n");
@@ -703,6 +742,9 @@ static void work_func(struct work_struct *work)
 	__le32 value, hashval[2];
 	int err;
 
+	if (dp->hung)
+		return;
+
 	if (test_and_clear_bit(CH397_SET_RX_MF, &dp->flags)) {
 		hashval[0] = swap_bytes(dp->mac_cfg.multi_filter[1]);
 		hashval[1] = swap_bytes(dp->mac_cfg.multi_filter[0]);
@@ -943,6 +985,17 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 			if (ch397_rx_frame_len(rx->header, ch397_profile(dev)->rx_len_has_fcs) < 0) {
 				netdev_err(dev->net, "%s : Bad Header Length: 0x%x\n", __func__, rx->header);
 				reset_ch397_rx_fixup_info(rx);
+				/*
+				 * 1a86:e396 frames its data this way when its MAC configuration
+				 * is no longer the one written at link up (seen after the chip
+				 * was moved from the CDC configuration without a restart, and
+				 * then no frame is ever accepted): write it again.
+				 */
+				if (ch397_profile(dev)->mac_cfg_clear) {
+					set_bit(CH397_CHECK_MAC, &dp->flags);
+					queue_delayed_work(dp->wq, &dp->schedule_work,
+							   msecs_to_jiffies(CH397_WORK_DELAY));
+				}
 				return 0;
 			}
 
@@ -1104,7 +1157,7 @@ static void ch397_status(struct usbnet *dev, struct urb *urb)
 	struct ch397_common_private *dp = dev->driver_priv;
 	__le16 crc_num;
 
-	if (urb->actual_length < 8)
+	if (urb->actual_length < 8 || dp->hung)
 		return;
 
 	if (urb->actual_length >= 12) {
@@ -1143,6 +1196,9 @@ static int ch397_link_reset(struct usbnet *dev)
 	u32 speed;
 	__le32 value;
 	int err;
+
+	if (dp->hung)
+		return -ENODEV;
 
 	mii_check_media(&dev->mii, 1, 1);
 	mii_ethtool_gset(&dev->mii, &ecmd);
@@ -1307,9 +1363,26 @@ static const struct usb_device_id ch397_cfgselector_ids[] = {
 };
 MODULE_DEVICE_TABLE(usb, ch397_cfgselector_ids);
 
+static unsigned long ch397_cfgselector_since;	/* jiffies when the selector was registered */
+
 static int ch397_cfgselector_choose_configuration(struct usb_device *udev)
 {
 	int i;
+
+	/*
+	 * A device that was connected before the selector registered has already
+	 * been given the core's choice (at boot, or when the module is loaded with
+	 * adapters plugged in). The firmware is only stable when the vendor
+	 * configuration is the first one after a restart, so restart the chip
+	 * with the vendor's own reset request; it re-enumerates and comes back
+	 * here as a new device. Until then the core's choice stands.
+	 */
+	if (time_before(udev->connect_time, ch397_cfgselector_since)) {
+		dev_info(&udev->dev, "configured before this driver loaded: restarting the chip\n");
+		usb_control_msg(udev, usb_sndctrlpipe(udev, 0), CH397_RESET_CMD,
+				USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE, 4, 0, NULL, 0, 1000);
+		return -ENODEV;
+	}
 
 	for (i = 0; i < udev->descriptor.bNumConfigurations; i++) {
 		struct usb_host_config *c = &udev->config[i];
@@ -1335,6 +1408,7 @@ static int __init ch397_init(void)
 	int ret;
 
 #ifdef CH397_CFGSELECTOR
+	ch397_cfgselector_since = jiffies;
 	ret = usb_register_device_driver(&ch397_cfgselector_driver, THIS_MODULE);
 	if (ret)
 		return ret;
