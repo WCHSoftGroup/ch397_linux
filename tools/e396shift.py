@@ -56,7 +56,8 @@ selftest()
 if __name__ == "__main__":
     import sys
     if len(sys.argv) < 5:
-        sys.exit("self-test passed. usage (root, raw socket): e396shift.py <interface> <count> <gap seconds> <frame size>...")
+        print("self-test passed. usage (root, raw socket): e396shift.py <interface> <count> <gap seconds> <frame size>...")
+        sys.exit(0)
     import socket, sys, time
     ifc, cnt, gap = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW); s.bind((ifc, 0))
