@@ -20,6 +20,9 @@
  * V1.4 - add support for multicast setting and parameters saving when autoneg off
  * V1.5 - add support for mac address filtering and fix tx_fixup/rx_fixup functions
  * e396 - add 1a86:e396 profile; fix tx_fixup use-after-free and status length check
+ *      - 1a86:e396: select the vendor configuration first; at 100 Mb send every
+ *        frame shifted by one nibble (see ch397_frame.h); repair the bulk
+ *        packet length registers of units that come up with 64
  *      - add flow control
  */
 
@@ -160,6 +163,8 @@ struct ch397_common_private {
 	struct ch397_chip_info chip_info;
 	struct ch397_mac_cfg mac_cfg;
 	struct ch397_rx_fixup_info rx_fixup_info;
+	u8 (*shift_tbl)[CH397_SHIFT_STEER];	/* per frame length, tx_shift_100 profiles only */
+	bool tx_shift;				/* link is at 100 Mb: use it */
 };
 
 /* Per-device differences, carried in driver_info->data. */
@@ -167,7 +172,14 @@ struct ch397_profile {
 	bool fw_cmds;		/* firmware >= 0x37 implements CH397_WR_ETH_MACCFG/_AUTONEG */
 	bool rx_len_has_fcs;	/* RX header length counts the trailing 4-byte FCS */
 	u32 mac_cfg_clear;	/* CH397_ETH_MAC_CFG bits to clear on every MAC write */
+	bool tx_shift_100;	/* 100 Mb transmit is one nibble out of step: see ch397_frame.h */
+	bool fix_ep_maxlen;	/* see ch397_fix_ep_maxlen() */
 };
+
+static bool e396_tx_shift = true;
+module_param(e396_tx_shift, bool, 0644);
+MODULE_PARM_DESC(e396_tx_shift,
+		 "1a86:e396 at 100 Mb: send frames shifted by one nibble (default on). Turn off for a link partner that accepts the chip's own framing.");
 
 static const struct ch397_profile ch397_default_profile = {
 	.fw_cmds = true,
@@ -186,6 +198,8 @@ static const struct ch397_profile ch397_e396_profile = {
 	 * clear, every frame arrives whole with a valid FCS (verified 2026-12-21).
 	 */
 	.mac_cfg_clear = BIT(3),
+	.tx_shift_100 = true,
+	.fix_ep_maxlen = true,
 };
 
 static const struct ch397_profile *ch397_profile(struct usbnet *dev)
@@ -741,6 +755,30 @@ static void work_func(struct work_struct *work)
 	}
 }
 
+/*
+ * Some 1a86:e396 units come up with these two words at 64, the full-speed
+ * packet size, on a high-speed bus; bulk OUT then never completes (TX queue
+ * timeouts, tx_packets stays 0). Working units read 512. The words are not
+ * documented: they were found by comparing working and stuck units, and
+ * writing 512 made every stuck unit transmit. Any other value is left alone.
+ */
+static void ch397_fix_ep_maxlen(struct usbnet *dev)
+{
+	static const u32 reg[] = { 0x40000648, 0x4000064c };
+	__le32 v;
+	int i;
+
+	if (dev->udev->speed != USB_SPEED_HIGH)
+		return;
+	for (i = 0; i < ARRAY_SIZE(reg); i++) {
+		if (ch397_read(dev, CH397_USB_RD_REG, reg[i], 4, &v) < 0 || le32_to_cpu(v) != 64)
+			continue;
+		v = cpu_to_le32(512);
+		ch397_write(dev, CH397_USB_WR_REG, reg[i], 4, &v);
+		dev_info(&dev->udev->dev, "bulk packet length word 0x%08x was 64, set to 512\n", reg[i]);
+	}
+}
+
 static int ch397_bind(struct usbnet *dev, struct usb_interface *intf)
 {
 	int ret;
@@ -766,6 +804,9 @@ static int ch397_bind(struct usbnet *dev, struct usb_interface *intf)
 		ret = -ENODEV;
 		goto out;
 	}
+
+	if (ch397_profile(dev)->fix_ep_maxlen)
+		ch397_fix_ep_maxlen(dev);
 
 	/*
 	 * Overwrite the auto-generated address only with good ones.
@@ -801,6 +842,18 @@ static int ch397_bind(struct usbnet *dev, struct usb_interface *intf)
 
 	dp = dev->driver_priv;
 	dp->dev = dev;
+	if (ch397_profile(dev)->tx_shift_100) {
+		dp->shift_tbl = kmalloc_array(CH397_SHIFT_ETH_MAX + 1, CH397_SHIFT_STEER, GFP_KERNEL);
+		if (!dp->shift_tbl) {
+			kfree(dp);
+			return -ENOMEM;
+		}
+		ch397_shift_table(dp->shift_tbl, CH397_SHIFT_ETH_MAX);
+		if (e396_tx_shift) {	/* shifted frames carry 14 bytes more: see CH397_SHIFT_ETH_MAX */
+			dev->net->mtu = CH397_SHIFT_MTU;
+			dev->net->max_mtu = CH397_SHIFT_MTU;
+		}
+	}
 	dp->autoneg = AUTONEG_ENABLE;
 	dp->speed = SPEED_100;
 	dp->duplex = DUPLEX_FULL;
@@ -830,6 +883,7 @@ static void ch397_unbind(struct usbnet *dev, struct usb_interface *intf)
 	cancel_delayed_work(&dp->schedule_work);
 	flush_workqueue(dp->wq);
 	destroy_workqueue(dp->wq);
+	kfree(dp->shift_tbl);
 	kfree(dev->driver_priv);
 }
 
@@ -954,10 +1008,51 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 	return 1;
 }
 
+/* 1a86:e396 at 100 Mb: the "nibble shift" in ch397_frame.h. */
+static struct sk_buff *ch397_tx_fixup_shift(struct usbnet *dev, struct sk_buff *skb, gfp_t flags)
+{
+	struct ch397_common_private *dp = dev->driver_priv;
+	unsigned int inner, packet_len, total;
+	struct sk_buff *skb2;
+	u8 *p;
+
+	if (skb->len < ETH_HLEN || skb_linearize(skb))
+		goto drop;
+	if (ch397_tx_shift_lengths(skb->len, &inner, &packet_len, &total))
+		goto drop;
+
+	/* Always a fresh buffer: every byte is rewritten and skb may be a clone. */
+	skb2 = alloc_skb(total, flags);
+	if (!skb2)
+		goto drop;
+	p = skb_put(skb2, total);
+	memset(p, 0, total);
+	put_unaligned_le32(packet_len, p);
+	ch397_shift_encode(skb->data, skb->len, inner, dp->shift_tbl[inner], p + CH397_TX_OVERHEAD);
+	dev_kfree_skb_any(skb);
+
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(3, 18, 12))
+	usbnet_set_skb_tx_stats(skb2, 1, 0);
+#else
+	dev->net->stats.tx_packets++;
+	dev->net->stats.tx_bytes += skb2->len;
+#endif
+
+	return skb2;
+
+drop:
+	dev_kfree_skb_any(skb);
+	return NULL;
+}
+
 static struct sk_buff *ch397_tx_fixup(struct usbnet *dev, struct sk_buff *skb, gfp_t flags)
 {
+	struct ch397_common_private *dp = dev->driver_priv;
 	unsigned int packet_len, total;
 	int pad, vlan;
+
+	if (dp->tx_shift && e396_tx_shift)
+		return ch397_tx_fixup_shift(dev, skb, flags);
 
 	/* Read the EtherType now: skb may be replaced by skb_copy_expand() below. */
 	if (skb->len < ETH_HLEN)
@@ -1087,6 +1182,7 @@ static int ch397_link_reset(struct usbnet *dev)
 	}
 
 	dp->presvd_mac_cfg = value;
+	dp->tx_shift = dp->shift_tbl && speed == SPEED_100;
 
 	netdev_dbg(dev->net, "link_reset() speed: %u duplex: %d\n", ethtool_cmd_speed(&ecmd), ecmd.duplex);
 
@@ -1174,8 +1270,8 @@ static const struct usb_device_id ch397_ids[] = {
 	},
 
 	/*
-	 * Vendor-class interface only: the device stays in CDC-ECM (config 2,
-	 * cdc_ether) unless the user selects config 1, so probe never switches it.
+	 * Vendor-class interface only. The USB core would pick config 2 (CDC-ECM,
+	 * cdc_ether); ch397_cfgselector_driver below asks it for config 1 instead.
 	 */
 	{
 		USB_DEVICE_INTERFACE_CLASS(0x1a86, 0xe396, USB_CLASS_VENDOR_SPEC),
@@ -1197,7 +1293,70 @@ static struct usb_driver ch397_driver = {
 	.disable_hub_initiated_lpm = 1,
 };
 
-module_usb_driver(ch397_driver);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0))
+#define CH397_CFGSELECTOR
+/*
+ * 1a86:e396 has three configurations: 1 vendor, 2 CDC-ECM, 3 CDC-NCM. The USB
+ * core picks 2, and this firmware drops off the bus when the configuration is
+ * changed afterwards. So have the core select the vendor configuration first,
+ * the way r8152 does.
+ */
+static const struct usb_device_id ch397_cfgselector_ids[] = {
+	{ USB_DEVICE(0x1a86, 0xe396) },
+	{},
+};
+MODULE_DEVICE_TABLE(usb, ch397_cfgselector_ids);
+
+static int ch397_cfgselector_choose_configuration(struct usb_device *udev)
+{
+	int i;
+
+	for (i = 0; i < udev->descriptor.bNumConfigurations; i++) {
+		struct usb_host_config *c = &udev->config[i];
+
+		if (c->desc.bNumInterfaces &&
+		    c->intf_cache[0]->altsetting->desc.bInterfaceClass == USB_CLASS_VENDOR_SPEC)
+			return c->desc.bConfigurationValue;
+	}
+
+	return -ENODEV;	/* the core falls back to its own choice */
+}
+
+static struct usb_device_driver ch397_cfgselector_driver = {
+	.name = "usb_ch397-cfgselector",
+	.choose_configuration = ch397_cfgselector_choose_configuration,
+	.id_table = ch397_cfgselector_ids,
+	.generic_subclass = 1,
+};
+#endif
+
+static int __init ch397_init(void)
+{
+	int ret;
+
+#ifdef CH397_CFGSELECTOR
+	ret = usb_register_device_driver(&ch397_cfgselector_driver, THIS_MODULE);
+	if (ret)
+		return ret;
+#endif
+	ret = usb_register(&ch397_driver);
+#ifdef CH397_CFGSELECTOR
+	if (ret)
+		usb_deregister_device_driver(&ch397_cfgselector_driver);
+#endif
+	return ret;
+}
+
+static void __exit ch397_exit(void)
+{
+	usb_deregister(&ch397_driver);
+#ifdef CH397_CFGSELECTOR
+	usb_deregister_device_driver(&ch397_cfgselector_driver);
+#endif
+}
+
+module_init(ch397_init);
+module_exit(ch397_exit);
 
 MODULE_AUTHOR(DRIVER_AUTHOR);
 MODULE_DESCRIPTION(DRIVER_DESC);
