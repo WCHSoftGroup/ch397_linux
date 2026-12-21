@@ -9,7 +9,7 @@ When use this vendor driver,  you needn't remove the cdc_ether driver cause this
 
 This driver supports USB2.0 to 100Mbps ethernet chip ch397.
 
-Adapters with USB ID 1a86:e396 (CH9151) need extra handling, most of all at 100Mbps. See [E396-CH9151.md](E396-CH9151.md) for the problems, what the driver does about them, limits and test results.
+Adapters with USB ID 1a86:e396 (CH9151) need extra handling, most of all at 100Mbps. See [E396-CH9151.md](E396-CH9151.md) for the problems, what the driver does about them, step-by-step install instructions, limits and test results.
 
 1. Open "Terminal"
 2. Switch to "driver" directory
