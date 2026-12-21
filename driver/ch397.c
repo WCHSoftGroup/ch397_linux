@@ -19,6 +19,13 @@
  * V1.3 - add support for frame in multiple usb packets
  * V1.4 - add support for multicast setting and parameters saving when autoneg off
  * V1.5 - add support for mac address filtering and fix tx_fixup/rx_fixup functions
+ * e396 - add 1a86:e396 profile; fix tx_fixup use-after-free and status length check
+ *      - 1a86:e396: select the vendor configuration first; at 100 Mb send every
+ *        frame shifted by one nibble (see ch397_frame.h); repair the bulk
+ *        packet length registers of units that come up with 64
+ *      - stop talking to a chip whose control requests time out; 1a86:e396:
+ *        restart a chip that was configured before this driver loaded, and
+ *        write the MAC configuration again when received data is misframed
  *      - add flow control
  */
 
@@ -42,6 +49,8 @@
 #include <linux/kernel.h>
 #include <linux/crc32.h>
 
+#include "ch397_frame.h"
+
 #define DRIVER_AUTHOR "WCH"
 #define DRIVER_DESC   "USB ethernet driver for ch336/ch339/ch396/ch397, etc."
 #define VERSION_DESC  "V1.5 On 2025.04"
@@ -54,7 +63,7 @@
 #define CH397_USB_WR_OTP     0x14
 #define CH397_USB_RD_PHY     0x15
 #define CH397_USB_WR_PHY     0x16
-#define CH397_RESET_CMD	     0x18
+#define CH397_RESET_CMD	     0x18	/* wValue 4: the chip restarts and re-enumerates */
 #define CH397_WR_ETH_MACCFG  0x1E
 #define CH397_WR_ETH_AUTONEG 0x1F
 
@@ -157,7 +166,59 @@ struct ch397_common_private {
 	struct ch397_chip_info chip_info;
 	struct ch397_mac_cfg mac_cfg;
 	struct ch397_rx_fixup_info rx_fixup_info;
+	u8 (*shift_tbl)[CH397_SHIFT_STEER];	/* per frame length, tx_shift_100 profiles only */
+	bool tx_shift;				/* link is at 100 Mb: use it */
+	bool hung;				/* a control request timed out: see ch397_ctrl_done() */
 };
+
+/* Per-device differences, carried in driver_info->data. */
+struct ch397_profile {
+	bool fw_cmds;		/* firmware >= 0x37 implements CH397_WR_ETH_MACCFG/_AUTONEG */
+	bool rx_len_has_fcs;	/* RX header length counts the trailing 4-byte FCS */
+	u32 mac_cfg_clear;	/* CH397_ETH_MAC_CFG bits to clear on every MAC write */
+	bool tx_shift_100;	/* 100 Mb transmit is one nibble out of step: see ch397_frame.h */
+	bool fix_ep_maxlen;	/* see ch397_fix_ep_maxlen() */
+};
+
+static bool e396_tx_shift = true;
+module_param(e396_tx_shift, bool, 0644);
+MODULE_PARM_DESC(e396_tx_shift,
+		 "1a86:e396 at 100 Mb: send frames shifted by one nibble (default on). Turn off for a link partner that accepts the chip's own framing.");
+
+static const struct ch397_profile ch397_default_profile = {
+	.fw_cmds = true,
+};
+
+/*
+ * 1a86:e396 (bcdDevice 7.3a, fwver 0x3a): same 8-byte TX/RX framing, but the
+ * firmware STALLs 0x1E/0x1F, so the MAC is configured with CH397_USB_WR_REG.
+ */
+static const struct ch397_profile ch397_e396_profile = {
+	.fw_cmds = false,
+	.rx_len_has_fcs = true,
+	/*
+	 * Firmware sets bit 3 after every link change; with it set, 802.3-length
+	 * frames (e.g. STP BPDUs) arrive truncated and no FCS is appended. With it
+	 * clear, every frame arrives whole with a valid FCS (verified 2026-12-21).
+	 */
+	.mac_cfg_clear = BIT(3),
+	.tx_shift_100 = true,
+	.fix_ep_maxlen = true,
+};
+
+static const struct ch397_profile *ch397_profile(struct usbnet *dev)
+{
+	const struct ch397_profile *p = (const void *)dev->driver_info->data;
+
+	return p ? p : &ch397_default_profile;
+}
+
+static bool ch397_has_fw_cmds(struct usbnet *dev)
+{
+	struct ch397_common_private *dp = dev->driver_priv;
+
+	return ch397_profile(dev)->fw_cmds && dp->chip_info.fwver >= 0x37;
+}
 
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 8, 0))
 
@@ -242,13 +303,44 @@ int usbnet_write_cmd(struct usbnet *dev, u8 cmd, u8 reqtype, u16 value, u16 inde
 
 #endif
 
+static bool ch397_hung(struct usbnet *dev)
+{
+	struct ch397_common_private *dp = dev->driver_priv;	/* NULL early in bind */
+
+	return dp && dp->hung;
+}
+
+/*
+ * A chip that stops answering makes every control request wait out its 5 s
+ * timeout, and link queries (ethtool, sysfs speed) make three of them while
+ * holding RTNL: one hung adapter then stalls all networking on the host. So
+ * after the first timeout, take the interface away and send nothing more.
+ * A chip in that state did not come back after its port was disabled and
+ * enabled again (it no longer enumerates); it needs its power removed.
+ */
+static void ch397_ctrl_done(struct usbnet *dev, int err)
+{
+	struct ch397_common_private *dp = dev->driver_priv;
+
+	if (err != -ETIMEDOUT || !dp || dp->hung)
+		return;
+	dp->hung = true;
+	netif_device_detach(dev->net);
+	netif_carrier_off(dev->net);
+	netdev_err(dev->net, "adapter stopped answering control requests; leaving it down. Unplug it and plug it in again.\n");
+}
+
 static int ch397_read(struct usbnet *dev, u8 cmd, u32 reg, u16 length, void *data)
 {
 	int err, i;
 	u16 value = (u16)(reg & 0xFFFF);
 	u16 index = (u16)((reg >> 16) & 0xFFFF);
 
+	if (ch397_hung(dev))
+		return -ENODEV;
+
 	err = usbnet_read_cmd(dev, cmd, USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE, value, index, data, length);
+	ch397_ctrl_done(dev, err);
 	if (err != length && err >= 0)
 		err = -EINVAL;
 
@@ -271,7 +363,11 @@ static int ch397_write(struct usbnet *dev, u8 cmd, u32 reg, u16 length, void *da
 	u16 value = (u16)(reg & 0xFFFF);
 	u16 index = (u16)((reg >> 16) & 0xFFFF);
 
+	if (ch397_hung(dev))
+		return -ENODEV;
+
 	err = usbnet_write_cmd(dev, cmd, USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE, value, index, data, length);
+	ch397_ctrl_done(dev, err);
 	if (err >= 0 && err < length)
 		err = -EINVAL;
 
@@ -313,7 +409,7 @@ static int ch397_write_shared_word(struct usbnet *dev, int phy, u8 reg, __le16 *
 static int ch397_mdio_read(struct net_device *net, int phy_id, int loc)
 {
 	struct usbnet *dev = netdev_priv(net);
-	__le16 res;
+	__le16 res = 0;	/* what a failed read returns */
 
 	if (phy_id) {
 		netdev_dbg(dev->net, "Only internal phy supported\n");
@@ -331,7 +427,6 @@ static int ch397_mdio_read(struct net_device *net, int phy_id, int loc)
 static void ch397_mdio_write(struct net_device *net, int phy_id, int loc, int val)
 {
 	struct usbnet *dev = netdev_priv(net);
-	struct ch397_common_private *dp = dev->driver_priv;
 	__le16 res = cpu_to_le16(val);
 
 	if (phy_id) {
@@ -339,7 +434,7 @@ static void ch397_mdio_write(struct net_device *net, int phy_id, int loc, int va
 		return;
 	}
 
-	if (dp->chip_info.fwver >= 0x37) {
+	if (ch397_has_fw_cmds(dev)) {
 		if ((res & ~(BMCR_SPEED100 | BMCR_ANENABLE | BMCR_ANRESTART | BMCR_FULLDPLX)) == 0x00) {
 			if ((res & (BMCR_SPEED100 | BMCR_FULLDPLX)) == (BMCR_SPEED100 | BMCR_FULLDPLX)) {
 				return;
@@ -413,7 +508,7 @@ static int ch397_set_settings(struct net_device *net, struct ethtool_cmd *cmd)
 #endif
 	}
 
-	if ((dp->chip_info.fwver >= 0x37) && (dp->speed == SPEED_100) && (dp->duplex == DUPLEX_FULL)) {
+	if (ch397_has_fw_cmds(dev) && (dp->speed == SPEED_100) && (dp->duplex == DUPLEX_FULL)) {
 		if (!dp->autoneg)
 			ch397_set_autoneg(dev, false);
 		else
@@ -647,6 +742,9 @@ static void work_func(struct work_struct *work)
 	__le32 value, hashval[2];
 	int err;
 
+	if (dp->hung)
+		return;
+
 	if (test_and_clear_bit(CH397_SET_RX_MF, &dp->flags)) {
 		hashval[0] = swap_bytes(dp->mac_cfg.multi_filter[1]);
 		hashval[1] = swap_bytes(dp->mac_cfg.multi_filter[0]);
@@ -670,13 +768,14 @@ static void work_func(struct work_struct *work)
 			return;
 		}
 		dp->presvd_mac_cfg = (value | dp->presvd_mac_mask_set) & ~dp->presvd_mac_mask_clear;
+		dp->presvd_mac_cfg &= ~ch397_profile(dp->dev)->mac_cfg_clear;
 
 		if (test_and_clear_bit(CH397_CHECK_MAC, &dp->flags)) {
 			if (!(dp->presvd_mac_cfg & CH397_RX_CTRL_EN) || !(dp->presvd_mac_cfg & CH397_TX_CTRL_EN))
 				dp->presvd_mac_cfg |= CH397_RX_CTRL_EN | CH397_TX_CTRL_EN;
 		}
 
-		if (dp->chip_info.fwver >= 0x37) {
+		if (ch397_has_fw_cmds(dp->dev)) {
 			err = ch397_write(dp->dev, CH397_WR_ETH_MACCFG, dp->presvd_mac_cfg, 0, NULL);
 			if (err < 0) {
 				netdev_err(dp->dev->net, "%s, Error setting mac-configure value.\n", __func__);
@@ -695,6 +794,30 @@ static void work_func(struct work_struct *work)
 		err = ch397_set_speed(dp, dp->autoneg, dp->speed, dp->duplex);
 		if (err)
 			netdev_err(dp->dev->net, "ch397_set_speed error, err: %d\n", err);
+	}
+}
+
+/*
+ * Some 1a86:e396 units come up with these two words at 64, the full-speed
+ * packet size, on a high-speed bus; bulk OUT then never completes (TX queue
+ * timeouts, tx_packets stays 0). Working units read 512. The words are not
+ * documented: they were found by comparing working and stuck units, and
+ * writing 512 made every stuck unit transmit. Any other value is left alone.
+ */
+static void ch397_fix_ep_maxlen(struct usbnet *dev)
+{
+	static const u32 reg[] = { 0x40000648, 0x4000064c };
+	__le32 v;
+	int i;
+
+	if (dev->udev->speed != USB_SPEED_HIGH)
+		return;
+	for (i = 0; i < ARRAY_SIZE(reg); i++) {
+		if (ch397_read(dev, CH397_USB_RD_REG, reg[i], 4, &v) < 0 || le32_to_cpu(v) != 64)
+			continue;
+		v = cpu_to_le32(512);
+		ch397_write(dev, CH397_USB_WR_REG, reg[i], 4, &v);
+		dev_info(&dev->udev->dev, "bulk packet length word 0x%08x was 64, set to 512\n", reg[i]);
 	}
 }
 
@@ -723,6 +846,9 @@ static int ch397_bind(struct usbnet *dev, struct usb_interface *intf)
 		ret = -ENODEV;
 		goto out;
 	}
+
+	if (ch397_profile(dev)->fix_ep_maxlen)
+		ch397_fix_ep_maxlen(dev);
 
 	/*
 	 * Overwrite the auto-generated address only with good ones.
@@ -758,6 +884,18 @@ static int ch397_bind(struct usbnet *dev, struct usb_interface *intf)
 
 	dp = dev->driver_priv;
 	dp->dev = dev;
+	if (ch397_profile(dev)->tx_shift_100) {
+		dp->shift_tbl = kmalloc_array(CH397_SHIFT_ETH_MAX + 1, CH397_SHIFT_STEER, GFP_KERNEL);
+		if (!dp->shift_tbl) {
+			kfree(dp);
+			return -ENOMEM;
+		}
+		ch397_shift_table(dp->shift_tbl, CH397_SHIFT_ETH_MAX);
+		if (e396_tx_shift) {	/* shifted frames carry 14 bytes more: see CH397_SHIFT_ETH_MAX */
+			dev->net->mtu = CH397_SHIFT_MTU;
+			dev->net->max_mtu = CH397_SHIFT_MTU;
+		}
+	}
 	dp->autoneg = AUTONEG_ENABLE;
 	dp->speed = SPEED_100;
 	dp->duplex = DUPLEX_FULL;
@@ -787,6 +925,7 @@ static void ch397_unbind(struct usbnet *dev, struct usb_interface *intf)
 	cancel_delayed_work(&dp->schedule_work);
 	flush_workqueue(dp->wq);
 	destroy_workqueue(dp->wq);
+	kfree(dp->shift_tbl);
 	kfree(dev->driver_priv);
 }
 
@@ -815,7 +954,7 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 			offset = rx->remaining_pad;
 			header = get_unaligned_le32(skb->data + offset);
 			offset = 0;
-			if ((header < ETH_MIN_PACKET_SIZE) || (header > ETH_DEF_PACKET_SIZE + VLAN_HLEN)) {
+			if (ch397_rx_frame_len(header, ch397_profile(dev)->rx_len_has_fcs) < 0) {
 				netdev_err(dev->net, "%s : Bad Header Length in S2: 0x%x\n", __func__, header);
 				reset_ch397_rx_fixup_info(rx);
 			}
@@ -843,13 +982,24 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 			/* get the packet length */
 			rx->size = (rx->header + 3) & 0xFFFC;
 
-			if ((rx->header < ETH_MIN_PACKET_SIZE) || (rx->header > ETH_DEF_PACKET_SIZE + VLAN_HLEN)) {
+			if (ch397_rx_frame_len(rx->header, ch397_profile(dev)->rx_len_has_fcs) < 0) {
 				netdev_err(dev->net, "%s : Bad Header Length: 0x%x\n", __func__, rx->header);
 				reset_ch397_rx_fixup_info(rx);
+				/*
+				 * 1a86:e396 frames its data this way when its MAC configuration
+				 * is no longer the one written at link up (seen after the chip
+				 * was moved from the CDC configuration without a restart, and
+				 * then no frame is ever accepted): write it again.
+				 */
+				if (ch397_profile(dev)->mac_cfg_clear) {
+					set_bit(CH397_CHECK_MAC, &dp->flags);
+					queue_delayed_work(dp->wq, &dp->schedule_work,
+							   msecs_to_jiffies(CH397_WORK_DELAY));
+				}
 				return 0;
 			}
 
-			if (rx->size > ((ETH_DEF_PACKET_SIZE + VLAN_HLEN + 3) & 0xFFFC)) {
+			if (rx->size > ((CH397_ETH_MAX + CH397_VLAN_HLEN + CH397_FCS_LEN + 3) & 0xFFFC)) {
 				netdev_err(dev->net, "%s : Bad RX Length: 0x%x\n", __func__, rx->size);
 				reset_ch397_rx_fixup_info(rx);
 				return 0;
@@ -886,6 +1036,8 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 			data_tmp = skb_put(rx->ch397_skb, copy_length);
 			memcpy(data_tmp, skb->data + offset, copy_length);
 			if (rx->state != STATE_S2) {
+				if (ch397_profile(dev)->rx_len_has_fcs)
+					skb_trim(rx->ch397_skb, ch397_rx_frame_len(rx->header, true));
 				usbnet_skb_return(dev, rx->ch397_skb);
 				rx->ch397_skb = NULL;
 			}
@@ -909,32 +1061,59 @@ static int ch397_rx_fixup(struct usbnet *dev, struct sk_buff *skb)
 	return 1;
 }
 
+/* 1a86:e396 at 100 Mb: the "nibble shift" in ch397_frame.h. */
+static struct sk_buff *ch397_tx_fixup_shift(struct usbnet *dev, struct sk_buff *skb, gfp_t flags)
+{
+	struct ch397_common_private *dp = dev->driver_priv;
+	unsigned int inner, packet_len, total;
+	struct sk_buff *skb2;
+	u8 *p;
+
+	if (skb->len < ETH_HLEN || skb_linearize(skb))
+		goto drop;
+	if (ch397_tx_shift_lengths(skb->len, &inner, &packet_len, &total))
+		goto drop;
+
+	/* Always a fresh buffer: every byte is rewritten and skb may be a clone. */
+	skb2 = alloc_skb(total, flags);
+	if (!skb2)
+		goto drop;
+	p = skb_put(skb2, total);
+	memset(p, 0, total);
+	put_unaligned_le32(packet_len, p);
+	ch397_shift_encode(skb->data, skb->len, inner, dp->shift_tbl[inner], p + CH397_TX_OVERHEAD);
+	dev_kfree_skb_any(skb);
+
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(3, 18, 12))
+	usbnet_set_skb_tx_stats(skb2, 1, 0);
+#else
+	dev->net->stats.tx_packets++;
+	dev->net->stats.tx_bytes += skb2->len;
+#endif
+
+	return skb2;
+
+drop:
+	dev_kfree_skb_any(skb);
+	return NULL;
+}
+
 static struct sk_buff *ch397_tx_fixup(struct usbnet *dev, struct sk_buff *skb, gfp_t flags)
 {
-	int pad;
-	int len = skb->len;
-	int packet_len = 0;
-	struct ethhdr *eth = eth_hdr(skb);
+	struct ch397_common_private *dp = dev->driver_priv;
+	unsigned int packet_len, total;
+	int pad, vlan;
 
-	if (eth->h_proto == htons(ETH_P_8021Q))
-		len = min(len, ETH_DEF_PACKET_SIZE + VLAN_HLEN);
-	else
-		len = min(len, ETH_DEF_PACKET_SIZE);
+	if (dp->tx_shift && e396_tx_shift)
+		return ch397_tx_fixup_shift(dev, skb, flags);
 
-	if (len < ETH_MIN_PACKET_SIZE)
-		len = ETH_MIN_PACKET_SIZE;
-
-	packet_len = len;
-	len += CH397_TX_OVERHEAD;
-	len = (len + 3) & 0xFFFFFFFC;
-
-	if (len == 512 || len == 1024) {
-		len += 4;
-		packet_len += 4;
-	}
-
-	len -= CH397_TX_OVERHEAD;
-	pad = len - skb->len;
+	/* Read the EtherType now: skb may be replaced by skb_copy_expand() below. */
+	if (skb->len < ETH_HLEN)
+		goto drop;
+	vlan = ((struct ethhdr *)skb->data)->h_proto == htons(ETH_P_8021Q);
+	if (ch397_tx_lengths(skb->len, vlan, &packet_len, &total))
+		goto drop;
+	pad = total - CH397_TX_OVERHEAD - skb->len;
 
 	if (skb_headroom(skb) < CH397_TX_OVERHEAD || skb_tailroom(skb) < pad) {
 		struct sk_buff *skb2;
@@ -952,15 +1131,8 @@ static struct sk_buff *ch397_tx_fixup(struct usbnet *dev, struct sk_buff *skb, g
 		__skb_put(skb, pad);
 	}
 
-	if (eth->h_proto == htons(ETH_P_8021Q))
-		packet_len = min(packet_len, ETH_DEF_PACKET_SIZE + VLAN_HLEN);
-	else
-		packet_len = min(packet_len, ETH_DEF_PACKET_SIZE);
 	memset(skb->data, 0, CH397_TX_OVERHEAD);
-	skb->data[0] = packet_len;
-	skb->data[1] = packet_len >> 8;
-	skb->data[2] = packet_len >> 16;
-	skb->data[3] = packet_len >> 24;
+	put_unaligned_le32(packet_len, skb->data);
 
 #if (LINUX_VERSION_CODE > KERNEL_VERSION(3, 18, 12))
 	usbnet_set_skb_tx_stats(skb, 1, 0);
@@ -972,6 +1144,10 @@ static struct sk_buff *ch397_tx_fixup(struct usbnet *dev, struct sk_buff *skb, g
 #endif
 
 	return skb;
+
+drop:
+	dev_kfree_skb_any(skb);
+	return NULL;
 }
 
 static void ch397_status(struct usbnet *dev, struct urb *urb)
@@ -981,13 +1157,15 @@ static void ch397_status(struct usbnet *dev, struct urb *urb)
 	struct ch397_common_private *dp = dev->driver_priv;
 	__le16 crc_num;
 
-	if (urb->actual_length < 8)
+	if (urb->actual_length < 8 || dp->hung)
 		return;
 
-	crc_num = *(__le16 *)((u8 *)urb->transfer_buffer + 10);
-	if (crc_num != dp->crc_num) {
-		netdev_dbg(dev->net, "ch397 rx crc: %d\n", crc_num);
-		dp->crc_num = crc_num;
+	if (urb->actual_length >= 12) {
+		crc_num = get_unaligned((__le16 *)((u8 *)urb->transfer_buffer + 10));
+		if (crc_num != dp->crc_num) {
+			netdev_dbg(dev->net, "ch397 rx crc: %d\n", le16_to_cpu(crc_num));
+			dp->crc_num = crc_num;
+		}
 	}
 
 	event = urb->transfer_buffer;
@@ -996,7 +1174,7 @@ static void ch397_status(struct usbnet *dev, struct urb *urb)
 		usbnet_link_change(dev, link, 1);
 		netdev_dbg(dev->net, "Link Status is: %d\n", link);
 		if (link == 0) {
-			if ((dp->chip_info.fwver < 0x37) || (dp->speed != SPEED_100) || (dp->duplex != DUPLEX_FULL)) {
+			if (!ch397_has_fw_cmds(dev) || (dp->speed != SPEED_100) || (dp->duplex != DUPLEX_FULL)) {
 				if (!dp->autoneg) {
 					set_bit(CH397_LINK_CHG, &dp->flags);
 					queue_delayed_work(dp->wq, &dp->schedule_work,
@@ -1019,6 +1197,9 @@ static int ch397_link_reset(struct usbnet *dev)
 	__le32 value;
 	int err;
 
+	if (dp->hung)
+		return -ENODEV;
+
 	mii_check_media(&dev->mii, 1, 1);
 	mii_ethtool_gset(&dev->mii, &ecmd);
 	speed = ethtool_cmd_speed(&ecmd);
@@ -1040,8 +1221,9 @@ static int ch397_link_reset(struct usbnet *dev)
 		value &= ~CH397_MEDIUM_FD;
 
 	value |= CH397_FLOWCTRL_EN;
+	value &= ~ch397_profile(dev)->mac_cfg_clear;
 
-	if (dp->chip_info.fwver >= 0x37) {
+	if (ch397_has_fw_cmds(dev)) {
 		err = ch397_write(dp->dev, CH397_WR_ETH_MACCFG, value, 0, NULL);
 		if (err < 0) {
 			netdev_err(dp->dev->net, "%s, Error setting mac-configure value.\n", __func__);
@@ -1056,6 +1238,7 @@ static int ch397_link_reset(struct usbnet *dev)
 	}
 
 	dp->presvd_mac_cfg = value;
+	dp->tx_shift = dp->shift_tbl && speed == SPEED_100;
 
 	netdev_dbg(dev->net, "link_reset() speed: %u duplex: %d\n", ethtool_cmd_speed(&ecmd), ecmd.duplex);
 
@@ -1072,6 +1255,19 @@ static const struct driver_info ch397_info = {
 	.status = ch397_status,
 	.link_reset = ch397_link_reset,
 	.reset = ch397_link_reset,
+};
+
+static const struct driver_info ch397_e396_info = {
+	.description = "WCH 1a86:e396 USB2.0 Ethernet",
+	.flags = FLAG_ETHER | FLAG_LINK_INTR | FLAG_MULTI_PACKET,
+	.bind = ch397_bind,
+	.unbind = ch397_unbind,
+	.rx_fixup = ch397_rx_fixup,
+	.tx_fixup = ch397_tx_fixup,
+	.status = ch397_status,
+	.link_reset = ch397_link_reset,
+	.reset = ch397_link_reset,
+	.data = (unsigned long)&ch397_e396_profile,
 };
 
 static int ch397_probe(struct usb_interface *intf, const struct usb_device_id *id)
@@ -1129,6 +1325,15 @@ static const struct usb_device_id ch397_ids[] = {
 		.driver_info = (unsigned long)&ch397_info,
 	},
 
+	/*
+	 * Vendor-class interface only. The USB core would pick config 2 (CDC-ECM,
+	 * cdc_ether); ch397_cfgselector_driver below asks it for config 1 instead.
+	 */
+	{
+		USB_DEVICE_INTERFACE_CLASS(0x1a86, 0xe396, USB_CLASS_VENDOR_SPEC),
+		.driver_info = (unsigned long)&ch397_e396_info,
+	},
+
 	{},
 };
 
@@ -1144,7 +1349,88 @@ static struct usb_driver ch397_driver = {
 	.disable_hub_initiated_lpm = 1,
 };
 
-module_usb_driver(ch397_driver);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0))
+#define CH397_CFGSELECTOR
+/*
+ * 1a86:e396 has three configurations: 1 vendor, 2 CDC-ECM, 3 CDC-NCM. The USB
+ * core picks 2, and this firmware drops off the bus when the configuration is
+ * changed afterwards. So have the core select the vendor configuration first,
+ * the way r8152 does.
+ */
+static const struct usb_device_id ch397_cfgselector_ids[] = {
+	{ USB_DEVICE(0x1a86, 0xe396) },
+	{},
+};
+MODULE_DEVICE_TABLE(usb, ch397_cfgselector_ids);
+
+static unsigned long ch397_cfgselector_since;	/* jiffies when the selector was registered */
+
+static int ch397_cfgselector_choose_configuration(struct usb_device *udev)
+{
+	int i;
+
+	/*
+	 * A device that was connected before the selector registered has already
+	 * been given the core's choice (at boot, or when the module is loaded with
+	 * adapters plugged in). The firmware is only stable when the vendor
+	 * configuration is the first one after a restart, so restart the chip
+	 * with the vendor's own reset request; it re-enumerates and comes back
+	 * here as a new device. Until then the core's choice stands.
+	 */
+	if (time_before(udev->connect_time, ch397_cfgselector_since)) {
+		dev_info(&udev->dev, "configured before this driver loaded: restarting the chip\n");
+		usb_control_msg(udev, usb_sndctrlpipe(udev, 0), CH397_RESET_CMD,
+				USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE, 4, 0, NULL, 0, 1000);
+		return -ENODEV;
+	}
+
+	for (i = 0; i < udev->descriptor.bNumConfigurations; i++) {
+		struct usb_host_config *c = &udev->config[i];
+
+		if (c->desc.bNumInterfaces &&
+		    c->intf_cache[0]->altsetting->desc.bInterfaceClass == USB_CLASS_VENDOR_SPEC)
+			return c->desc.bConfigurationValue;
+	}
+
+	return -ENODEV;	/* the core falls back to its own choice */
+}
+
+static struct usb_device_driver ch397_cfgselector_driver = {
+	.name = "usb_ch397-cfgselector",
+	.choose_configuration = ch397_cfgselector_choose_configuration,
+	.id_table = ch397_cfgselector_ids,
+	.generic_subclass = 1,
+};
+#endif
+
+static int __init ch397_init(void)
+{
+	int ret;
+
+#ifdef CH397_CFGSELECTOR
+	ch397_cfgselector_since = jiffies;
+	ret = usb_register_device_driver(&ch397_cfgselector_driver, THIS_MODULE);
+	if (ret)
+		return ret;
+#endif
+	ret = usb_register(&ch397_driver);
+#ifdef CH397_CFGSELECTOR
+	if (ret)
+		usb_deregister_device_driver(&ch397_cfgselector_driver);
+#endif
+	return ret;
+}
+
+static void __exit ch397_exit(void)
+{
+	usb_deregister(&ch397_driver);
+#ifdef CH397_CFGSELECTOR
+	usb_deregister_device_driver(&ch397_cfgselector_driver);
+#endif
+}
+
+module_init(ch397_init);
+module_exit(ch397_exit);
 
 MODULE_AUTHOR(DRIVER_AUTHOR);
 MODULE_DESCRIPTION(DRIVER_DESC);
